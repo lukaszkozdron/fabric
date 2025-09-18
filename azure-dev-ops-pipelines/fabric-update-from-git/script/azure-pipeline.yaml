@@ -1,0 +1,11 @@
+trigger: none
+pool: 
+  vmImage: 'windows-latest'
+
+extends:
+  template: ../../template/update-from-git.yaml
+  parameters:
+    variableGroup: fabric-cicd-ns # variable library passed to template
+    # variables:
+    # 1. WorkspaceId
+    # 2.

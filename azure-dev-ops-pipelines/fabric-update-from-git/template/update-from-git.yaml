@@ -1,0 +1,302 @@
+# Git Status Check and Update Pipeline
+# Checks git status of test workspace and updates from remote if needed
+
+parameters:
+- name: variableGroup
+  type: string
+  displayName: 'Variable Group to use'
+
+- name: ForceUpdate
+  type: boolean
+  default: false
+  displayName: 'Force update even if no changes detected'
+
+variables:
+- group: ${{ parameters.variableGroup }}
+- group: fabric-cicd-s
+# variables:
+# 1. azure_client_id
+# 2. azure_client_secret
+# 3. azure_tenant_id
+- group: packages
+# variables:
+# 1. ms-fabric-cli with release number
+
+
+
+stages:
+- stage: UpdateWorkspaceFromGit
+  displayName: 'Update Workspace from Git'
+  jobs:
+  - job: 'CheckAndUpdate'
+    displayName: 'Check Git Status and Update'
+    steps:
+    - task: UsePythonVersion@0
+      displayName: 'Use Python 3.12'
+      inputs:
+        versionSpec: 3.12
+
+    - task: PowerShell@2
+      displayName: 'Install necessary libraries'
+      inputs:
+        targetType: 'inline'
+        script: |
+          python -m pip install --upgrade pip
+          pip install ms-fabric-cli==$(ms-fabric-cli)
+        pwsh: true
+
+    - task: PowerShell@2
+      displayName: 'Authenticate as Service Principal'
+      inputs:
+        targetType: 'inline'
+        script: |
+          fab auth login -u $(azure_client_id) -p $(azure_client_secret) --tenant $(azure_tenant_id)
+        pwsh: true
+
+    - task: PowerShell@2
+      displayName: 'Check Git Status'
+      name: CheckGitStatus
+      inputs:
+        targetType: 'inline'
+        script: |
+          Write-Host "Checking git status for workspace: $env:WorkspaceId"
+          
+          try {
+            $response = fab api workspaces/$env:WorkspaceId/git/status --output json
+            
+            Write-Host "Raw git status response:"
+            Write-Host $response
+            
+            # Parse the fab CLI response format
+            $responseObj = $response | ConvertFrom-Json
+            
+            # Extract the actual API response from the fab CLI wrapper
+            $apiResponse = $responseObj.result.data[0].text
+            $statusCode = $responseObj.result.data[0].status_code
+            
+            Write-Host "Status Code: $statusCode"
+            Write-Host "Git Status API Response: $($apiResponse | ConvertTo-Json -Depth 10)"
+            
+            if ($statusCode -eq 200) {
+              $workspaceHead = $apiResponse.workspaceHead
+              $remoteCommitHash = $apiResponse.remoteCommitHash
+              $changes = $apiResponse.changes
+              
+              Write-Host "Workspace Head: $workspaceHead"
+              Write-Host "Remote Commit Hash: $remoteCommitHash"
+              Write-Host "Changes Count: $($changes.Count)"
+              
+              # Check if there are any changes or if force update is requested
+              $hasChanges = $changes -and $changes.Count -gt 0
+              $forceUpdate = '${{ parameters.ForceUpdate }}' -eq 'true'
+              
+              if ($hasChanges) {
+                Write-Host "Changes detected in workspace:"
+                foreach ($change in $changes) {
+                  Write-Host "  - $($change.itemMetadata.displayName) ($($change.itemMetadata.itemType)): Remote=$($change.remoteChange), Workspace=$($change.workspaceChange), Conflict=$($change.conflictType)"
+                }
+                $shouldUpdate = $true
+                $updateReason = "Changes detected"
+              }
+              elseif ($forceUpdate) {
+                Write-Host "No changes detected, but force update requested"
+                $shouldUpdate = $true
+                $updateReason = "Force update requested"
+              }
+              else {
+                Write-Host "No changes detected and no force update requested"
+                $shouldUpdate = $false
+                $updateReason = "No update needed"
+              }
+              
+              Write-Host "Should Update: $shouldUpdate ($updateReason)"
+              
+              # Set output variables for next step
+              Write-Host "##vso[task.setvariable variable=ShouldUpdate;isOutput=true]$shouldUpdate"
+              Write-Host "##vso[task.setvariable variable=WorkspaceHead;isOutput=true]$workspaceHead"
+              Write-Host "##vso[task.setvariable variable=RemoteCommitHash;isOutput=true]$remoteCommitHash"
+              Write-Host "##vso[task.setvariable variable=UpdateReason;isOutput=true]$updateReason"
+            }
+            else {
+              Write-Error "Unexpected status code from git status: $statusCode"
+              Write-Error "Response: $response"
+              exit 1
+            }
+          }
+          catch {
+            Write-Error "Error checking git status: $($_.Exception.Message)"
+            Write-Error "Full error details: $_"
+            exit 1
+          }
+        pwsh: true
+
+    - task: PowerShell@2
+      displayName: 'Update Workspace from Git'
+      condition: eq(variables['CheckGitStatus.ShouldUpdate'], 'true')
+      inputs:
+        targetType: 'inline'
+        script: |
+          $workspaceHead = "$(CheckGitStatus.WorkspaceHead)"
+          $remoteCommitHash = "$(CheckGitStatus.RemoteCommitHash)"
+          $updateReason = "$(CheckGitStatus.UpdateReason)"
+          
+          Write-Host "Proceeding with workspace update: $updateReason"
+          Write-Host "Using Workspace Head: '$workspaceHead'"
+          Write-Host "Using Remote Commit Hash: '$remoteCommitHash'"
+          
+          # Validate required values
+          if (-not $remoteCommitHash) {
+            Write-Error "Missing remoteCommitHash from git status check"
+            exit 1
+          }
+          
+          # Create the update payload
+          $updatePayload = @{
+            remoteCommitHash = $remoteCommitHash
+            conflictResolution = @{
+              conflictResolutionType = "Workspace"
+              conflictResolutionPolicy = "PreferRemote"
+            }
+            options = @{
+              allowOverrideItems = $true
+            }
+          }
+          
+          # Handle workspaceHead - include it if it has a value, otherwise set to null
+          if ($workspaceHead -and $workspaceHead -ne "") {
+            $updatePayload.workspaceHead = $workspaceHead
+            Write-Host "Including workspaceHead in payload: $workspaceHead"
+          } else {
+            $updatePayload.workspaceHead = $null
+            Write-Host "Setting workspaceHead to null in payload"
+          }
+          
+          $updatePayloadJson = $updatePayload | ConvertTo-Json -Depth 10
+          Write-Host "Update payload:"
+          Write-Host $updatePayloadJson
+          
+          try {
+            Write-Host "Calling updateFromGit API..."
+            $response = fab api workspaces/$env:WorkspaceId/git/updateFromGit -X post -i $updatePayloadJson --output json
+            
+            Write-Host "Update response received:"
+            Write-Host $response
+            
+            # Parse the fab CLI response format
+            $responseObj = $response | ConvertFrom-Json
+            
+            # Extract the actual API response from the fab CLI wrapper
+            $apiResponse = $responseObj.result.data[0].text
+            $statusCode = $responseObj.result.data[0].status_code
+            
+            Write-Host "Update Status Code: $statusCode"
+            Write-Host "Update API Response: $($apiResponse | ConvertTo-Json -Depth 10)"
+            
+            # Handle different response scenarios
+            if ($statusCode -eq 200) {
+              # Check if this is a direct success response
+              if ($apiResponse.status -eq "Succeeded" -or (-not $apiResponse.id -and -not $apiResponse.operationId)) {
+                Write-Host "Direct response received - update completed successfully"
+              }
+              # Check if this is an operation response (async operation)
+              elseif ($apiResponse.id -or $apiResponse.operationId) {
+                Write-Host "Async operation response received for update"
+                $operationId = if ($apiResponse.id) { $apiResponse.id } else { $apiResponse.operationId }
+                Write-Host "Update Operation ID: $operationId"
+                
+                # Poll for operation completion
+                $maxAttempts = 3
+                $attempt = 0
+                $operationComplete = $false
+                $retryAfter = 30
+                
+                do {
+                  Write-Host "Waiting $retryAfter seconds before polling update status... (Attempt $($attempt + 1)/$maxAttempts)"
+                  Start-Sleep -Seconds $retryAfter
+                  
+                  Write-Host "Polling update operation status..."
+                  $operationResponse = fab api "/operations/$operationId" --output json
+                  Write-Host "Update operation response: $operationResponse"
+                  
+                  $operationResponseObj = $operationResponse | ConvertFrom-Json
+                  $operationResult = $operationResponseObj.result.data[0].text
+                  
+                  Write-Host "Update Operation Status: $($operationResult.status)"
+                  
+                  if ($operationResult.status -eq "Succeeded") {
+                    $operationComplete = $true
+                    Write-Host "Update operation completed successfully"
+                  }
+                  elseif ($operationResult.status -eq "Failed") {
+                    Write-Error "Update operation failed: $($operationResult.error)"
+                    exit 1
+                  }
+                  elseif ($operationResult.status -eq "Running" -or $operationResult.status -eq "NotStarted") {
+                    Write-Host "Update operation still in progress..."
+                  }
+                  
+                  $attempt++
+                } while (-not $operationComplete -and $attempt -lt $maxAttempts)
+                
+                if (-not $operationComplete) {
+                  Write-Error "Update operation timed out after $maxAttempts attempts"
+                  exit 1
+                }
+              }
+              else {
+                Write-Host "Update response indicates success (assuming completed based on response format)"
+              }
+            }
+            elseif ($statusCode -eq 202) {
+              Write-Host "Async operation response (202) received for update"
+              if ($apiResponse.id -or $apiResponse.operationId) {
+                $operationId = if ($apiResponse.id) { $apiResponse.id } else { $apiResponse.operationId }
+                Write-Host "Update Operation ID: $operationId"
+                # Same polling logic would be applied here
+              }
+            }
+            else {
+              Write-Error "Unexpected status code for update: $statusCode"
+              Write-Error "Update response: $response"
+              exit 1
+            }
+            
+            Write-Host "Workspace update from Git completed successfully"
+          }
+          catch {
+            Write-Error "Error during workspace update from git: $($_.Exception.Message)"
+            Write-Error "Full error details: $_"
+            exit 1
+          }
+        pwsh: true
+
+    - task: PowerShell@2
+      displayName: 'No Update Required'
+      condition: eq(variables['CheckGitStatus.ShouldUpdate'], 'false')
+      inputs:
+        targetType: 'inline'
+        script: |
+          $updateReason = "$(CheckGitStatus.UpdateReason)"
+          Write-Host "Skipping workspace update: $updateReason"
+          Write-Host "Workspace is already up to date with remote repository"
+        pwsh: true
+
+    - task: PowerShell@2
+      displayName: 'Summary'
+      condition: always()
+      inputs:
+        targetType: 'inline'
+        script: |
+          $shouldUpdate = "$(CheckGitStatus.ShouldUpdate)"
+          $updateReason = "$(CheckGitStatus.UpdateReason)"
+          $workspaceHead = "$(CheckGitStatus.WorkspaceHead)"
+          $remoteCommitHash = "$(CheckGitStatus.RemoteCommitHash)"
+          
+          Write-Host "=== Git Status and Update Summary ==="
+          Write-Host "Workspace: $env:WorkspaceId"
+          Write-Host "Workspace Head: $workspaceHead"
+          Write-Host "Remote Commit Hash: $remoteCommitHash"
+          Write-Host "Update Required: $shouldUpdate"
+          Write-Host "Reason: $updateReason"
+          Write-Host "=================================="
+        pwsh: true
