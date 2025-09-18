@@ -8,4 +8,3 @@ extends:
     variableGroup: fabric-cicd-ns # variable library passed to template
     # variables:
     # 1. WorkspaceId
-    # 2.

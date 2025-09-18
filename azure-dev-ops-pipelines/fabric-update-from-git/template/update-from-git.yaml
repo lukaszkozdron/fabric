@@ -155,6 +155,7 @@ stages:
             remoteCommitHash = $remoteCommitHash
             conflictResolution = @{
               conflictResolutionType = "Workspace"
+              # by default PreferRemote but can be changed to PreferWorkspace
               conflictResolutionPolicy = "PreferRemote"
             }
             options = @{
